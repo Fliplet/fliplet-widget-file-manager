@@ -35,7 +35,8 @@ var currentAppId;
 var currentAppName;
 var currentFolders;
 var currentFiles;
-var restoredItems = 0;
+var mediaViewRevision = 0;
+var mediaActionRunning = false;
 var currentSearchResult;
 var deletedOnly = false;
 
@@ -158,7 +159,7 @@ function navigateToFolder($item) {
   backItem.tempElement = $item;
 
   backItem.back = function() {
-    getFolderContents(backItem.tempElement);
+    return getFolderContents(backItem.tempElement);
   };
 
   backItem.type = 'folderId';
@@ -294,7 +295,8 @@ function updateAppMetrics(appId) {
     });
 }
 
-function getFolderContentsById(id, type, isSearchNav) {
+function getFolderContentsById(id, type, isSearchNav, keepRows = false) {
+  var revision = ++mediaViewRevision;
   var options = {
     cdn: useCdn
   };
@@ -335,14 +337,18 @@ function getFolderContentsById(id, type, isSearchNav) {
     options.folderId = currentFolderId = id;
   }
 
-  currentFolders = [];
-  currentFiles = [];
-  $folderContents.empty();
+  if (!keepRows) {
+    clearMediaRows();
+  }
 
   showSpinner(true);
 
-  Fliplet.Media.Folders.get(options).then(function(response) {
-    if (!isSearchNav) {
+  return Fliplet.Media.Folders.get(options).then(function(response) {
+    if (revision !== mediaViewRevision) {
+      return;
+    }
+
+    if (!isSearchNav && !keepRows) {
       var navItem = navStack[navStack.length - 1];
 
       switch (navItem.type) {
@@ -372,6 +378,10 @@ function getFolderContentsById(id, type, isSearchNav) {
       }
     }
 
+    if (keepRows) {
+      clearMediaRows();
+    }
+
     if (response.files.length === 0 && response.folders.length === 0) {
       $('.empty-state').addClass('active');
       $selectAllCheckbox.addClass('active');
@@ -389,15 +399,18 @@ function getFolderContentsById(id, type, isSearchNav) {
 
       renderList();
     }
-  }, function() {
-    $('.empty-state').addClass('active');
-  }).then(function() {
-    showSpinner(false);
-  }).catch(function(err) {
-    showSpinner(false);
-    Fliplet.Modal.alert({
-      message: Fliplet.parseError(err)
-    });
+  }).catch(function(error) {
+    if (revision === mediaViewRevision) {
+      if (keepRows) {
+        showMediaRefreshError(error);
+      } else {
+        $('.empty-state').addClass('active');
+      }
+    }
+  }).finally(function() {
+    if (revision === mediaViewRevision) {
+      showSpinner(false);
+    }
   });
 }
 
@@ -419,245 +432,391 @@ function loadTrashFolder() {
   toggleStorageUsage();
 }
 
-function restoreAction(type, id) {
-  var url = 'v1/media/' + type + '/' + id + '/restore';
+function getMediaSelection(selector = '.file-row.active') {
+  var folderById = new Map(currentFolders.map(folder => [Number(folder.id), folder]));
+  var fileById = new Map(currentFiles.map(file => [Number(file.id), file]));
 
-  return Fliplet.API.request({
-    url: url,
-    method: 'POST'
-  }).then(function() {
-    updateCheckboxStatus();
-    restoredItems++;
+  return $(selector).toArray().map(function(element) {
+    var id = Number(element.dataset.id);
+    var type = element.dataset.fileType === 'folder' ? 'folders' : 'files';
+    var entry = (type === 'folders' ? folderById : fileById).get(id) || {};
+    var parentIds = (entry.parents || [])
+      .filter(parent => parent.type === 'folder')
+      .map(parent => Number(parent.data.id));
 
-    $('.file-table-header input[type="checkbox"]').prop('checked', false);
+    var parentId = Number(element.dataset.folder);
+    var currentParent = entry.parentFolder || folderById.get(parentId);
+
+    while (currentParent && !parentIds.includes(Number(currentParent.id))) {
+      parentIds.push(Number(currentParent.id));
+      currentParent = currentParent.parentFolder || folderById.get(Number(currentParent.parentId));
+    }
+
+    if (parentId && !parentIds.includes(parentId)) {
+      parentIds.push(parentId);
+    }
+
+    return { element, id, name: element.dataset.name, appId: entry.appId || element.dataset.appId, type, parentId, parentIds };
   });
 }
 
-function restoreParentFolder(options) {
-  Fliplet.API.request(options.request)
-    .then(function(result) {
-      if (!result) { return; }
+function requestMediaAction(action, item) {
+  if (action === 'trash') {
+    var method = item.type === 'folders' ? 'Folders' : 'Files';
 
-      showSpinner(false);
-      loadTrashFolder();
+    return Fliplet.Media[method].delete(item.id);
+  }
 
-      Fliplet.Modal.confirm({
-        title: 'Restore complete',
-        message: options.parentFolderName + ' restored',
-        buttons: {
-          cancel: {
-            label: 'Go to folder',
-            className: 'btn-default'
-          },
-          confirm: {
-            label: 'OK',
-            className: 'btn-primary'
-          }
-        }
-      }).then(function(result) {
-        if (!result) {
-          navigateToFolderItem(options.element);
-        }
-      });
-    }).catch(function(error) {
-      showSpinner(false);
+  var url = action === 'restore'
+    ? 'v1/media/' + item.type + '/' + item.id + '/restore'
+    : 'v1/media/deleted/' + item.type + '/' + item.id;
 
-      Fliplet.Modal.alert({
-        title: 'Restore failed',
-        message: Fliplet.parseError(error)
-      });
+  return Fliplet.API.request({ url, method: action === 'restore' ? 'POST' : 'DELETE' });
+}
 
-      $('.file-table-body .file-row').removeClass('restore-fade');
+function removeMediaRows(items, action) {
+  const folderIds = new Set(items.filter(item => item.type === 'folders').map(item => item.id));
+
+  if (action === 'purge' && folderIds.size) {
+    const descendants = getMediaSelection('.file-row')
+      .filter(item => item.parentIds.some(id => folderIds.has(id)));
+
+    items = items.concat(descendants);
+
+    descendants.filter(item => item.type === 'folders').forEach(item => folderIds.add(item.id));
+  }
+
+  const fileIds = new Set(items.filter(item => item.type === 'files').map(item => item.id));
+
+  currentFolders = currentFolders.filter(folder => !folderIds.has(Number(folder.id)));
+  currentFiles = currentFiles.filter(file => !fileIds.has(Number(file.id)));
+  items.forEach(item => $(item.element).remove());
+
+  if (isActiveSearch && currentSearchResult) {
+    currentSearchResult = currentSearchResult.filter(item => {
+      return !(item.type === 'folder' ? folderIds : fileIds).has(Number(item.id));
     });
-}
-
-function restoreTrashItems(items) {
-  restoredItems = 0;
-
-  var restorePromises = [];
-
-  $(items).each(function() {
-    var $element = $(this);
-    var itemID = Number($element.attr('data-id'));
-    var itemName = $element.attr('data-name');
-    var parentFolderId = $element.attr('data-folder');
-    var itemType = $element.data('file-type') === 'folder'
-      ? 'folders'
-      : 'files';
-
-    showSpinner(true);
-
-    $element.addClass('restore-fade');
-
-    if (navStack.length > 1 && parentFolderId) {
-      var parentFolderName = navStack[navStack.length - 1].name;
-
-      Fliplet.Modal.confirm({
-        title: 'Restoration failed',
-        message: '<span style="font-weight: bold;">' + itemName + '</span> cannot be restored. To restore this file, you`ll need to restore the <span style="font-weight: bold;">' + parentFolderName + '</span> folder',
-        buttons: {
-          cancel: {
-            label: 'Cancel',
-            className: 'btn-default'
-          },
-          confirm: {
-            label: 'Restore',
-            className: 'btn-primary'
-          }
-        }
-      }).then(function(result) {
-        if (result) {
-          restoreParentFolder({
-            request: {
-              url: 'v1/media/folders/' + parentFolderId + '/restore',
-              method: 'POST'
-            },
-            parentFolderName: parentFolderName,
-            element: $element
-          });
-        }
-      });
-
-      return false;
-    }
-
-    if ($('[data-browse-trash] span').hasClass('active-trash')) {
-      restoreAction(itemType, itemID).then(function() {
-        $element.removeClass('restore-fade');
-        showSpinner(false);
-
-        Fliplet.Utils.remove(itemType === 'folders'
-          ? currentFolders
-          : currentFiles, function(item) {
-          return item.id !== itemID;
-        });
-
-        $element.remove();
-
-        if (!currentFolders.length || !currentFiles.length) {
-          $('.empty-state').addClass('active');
-        }
-
-        if (restoredItems === items.length && restoredItems !== 1) {
-          Fliplet.Modal.alert({
-            title: 'Restore complete',
-            message: items.length + ' items restored'
-          });
-        } else if (restoredItems === items.length && restoredItems === 1) {
-          Fliplet.Modal.confirm({
-            title: 'Restore complete',
-            message: itemName + ' restored',
-            buttons: {
-              cancel: {
-                label: 'Go to folder',
-                className: 'btn-default'
-              },
-              confirm: {
-                label: 'OK',
-                className: 'btn-primary'
-              }
-            }
-          }).then(function(result) {
-            if (!result) {
-              navigateToFolderItem($element);
-              $newBtn.parent().show();
-            }
-          });
-        }
-      }).catch(function(error) {
-        showSpinner(false);
-
-        Fliplet.Modal.alert({
-          title: 'Restore failed',
-          message: Fliplet.parseError(error)
-        });
-      });
-
-      return;
-    }
-
-    showSpinner(false);
-    $element.removeClass('restore-fade');
-
-    return restorePromises.push(restoreAction(itemType, itemID));
-  });
-
-  if (restorePromises.length) {
-    return Promise.all(restorePromises);
   }
 }
 
-function removeTrashItems(items) {
-  restoredItems = 0;
+function clearMediaRows() {
+  currentFolders = [];
+  currentFiles = [];
+  $folderContents.empty();
+}
 
-  $(items).each(function() {
-    var $element = $(this);
-    var itemID = $element.data('id');
-    var itemName = $element.data('name');
-    var itemAppId = $element.data('app-id');
-    var deletePromise;
-
-    showSpinner(true);
-
-    if ($element.attr('data-file-type') === 'folder') {
-      deletePromise = Fliplet.API.request({
-        url: 'v1/media/deleted/folders/' + itemID,
-        method: 'DELETE'
-      }).then(function() {
-        $element.remove();
-        updateCheckboxStatus();
-        restoredItems++;
-
-        currentFolders = currentFolders.filter(function(folder) {
-          return folder.id !== itemID;
-        });
-
-        $('.file-table-header input[type="checkbox"]').prop('checked', false);
-      });
-    } else {
-      deletePromise = Fliplet.API.request({
-        url: 'v1/media/deleted/files/' + itemID,
-        method: 'DELETE'
-      }).then(function() {
-        $element.remove();
-        updateCheckboxStatus();
-        restoredItems++;
-
-        currentFiles = currentFiles.filter(function(file) {
-          return file.id !== itemID;
-        });
-
-        $('.file-table-header input[type="checkbox"]').prop('checked', false);
-      });
-    }
-
-    deletePromise.then(function() {
-      showSpinner(false);
-
-      if (restoredItems === items.length) {
-        var title = 'Deletion complete';
-
-        Fliplet.Modal.alert({
-          title: title,
-          message: restoredItems !== 1 ? items.length + ' items deleted' : itemName + ' deleted'
-        });
-      }
-
-      return updateAppMetrics(itemAppId);
-    }).then(function() {
-      toggleStorageUsage();
-    }).catch(function(error) {
-      showSpinner(false);
-      Fliplet.Modal.alert({
-        title: 'Deletion failed',
-        message: Fliplet.parseError(error)
-      });
-    });
+function showMediaRefreshError(error) {
+  return Fliplet.Modal.alert({
+    title: 'Could not refresh files',
+    message: Fliplet.parseError(error, 'Please try again.')
   });
 }
 
+function showMediaActionError(title, failure, count, total) {
+  const feedback = window.FileManagerLifecycle.getRateLimitMessage(failure.error, count, total);
+
+  return Fliplet.Modal.alert({
+    title,
+    message: feedback || $('<span>').text(failure.item.name || '').html() + '<br>'
+      + Fliplet.parseError(failure.error, 'Please try again.')
+  });
+}
+
+function refreshMediaSearch(cachedOnly = false) {
+  if (!isActiveSearch || !$searchTerm.val()) {
+    return Promise.resolve();
+  }
+
+  const page = $pagination.is(':empty') ? 1 : $pagination.pagination('getSelectedPageNum');
+
+  if (cachedOnly) {
+    renderSearchResult(currentSearchResult, $searchType.val(), page);
+
+    return Promise.resolve();
+  }
+
+  return search($searchType.val(), $searchTerm.val(), page).catch(showMediaRefreshError);
+}
+
+function isMediaRateLimit(failure) {
+  return failure && failure.error && Number(failure.error.status) === 429;
+}
+
+function updateCompletedMediaMetrics(completed) {
+  const appIds = new Set(completed.map(item => item.appId || currentAppId).filter(Boolean));
+
+  return Promise.all(Array.from(appIds, appId => updateAppMetrics(appId).catch(function(error) {
+    // The action already completed. Storage can be reloaded independently.
+    console.warn('Could not refresh File Manager storage usage.', error);
+  }))).then(function() {
+    toggleStorageUsage();
+  });
+}
+
+function clearMediaSelection() {
+  removeSelection();
+  updateCheckboxStatus();
+}
+
+async function runSelectedMediaAction(action, items, canApply, removeRows = true) {
+  showSpinner(true);
+
+  const result = await window.FileManagerLifecycle.runMediaActions(
+    items,
+    action,
+    requestMediaAction,
+    canApply,
+    removeRows ? affected => removeMediaRows(affected, action) : function() {}
+  );
+
+  if (canApply()) {
+    showSpinner(false);
+    clearMediaSelection();
+
+    if (result.completed.length && !isMediaRateLimit(result.failure)) {
+      updateCompletedMediaMetrics(result.completed);
+    }
+  }
+
+  return result;
+}
+
+async function restoreParentFolder(item, parentFolderName, canApply) {
+  const name = $('<span>').text(item.name).html();
+  const parent = $('<span>').text(parentFolderName).html();
+  const confirmed = await Fliplet.Modal.confirm({
+    title: 'Restoration failed',
+    message: '<strong>' + name + '</strong> cannot be restored. To restore this item, you’ll need to restore the <strong>' + parent + '</strong> folder.',
+    buttons: {
+      cancel: { label: 'Cancel', className: 'btn-default' },
+      confirm: { label: 'Restore', className: 'btn-primary' }
+    }
+  });
+
+  if (!confirmed || !canApply()) {
+    return;
+  }
+
+  showSpinner(true);
+
+  try {
+    await requestMediaAction('restore', { type: 'folders', id: item.parentId });
+  } catch (error) {
+    if (canApply()) {
+      await showMediaActionError('Restore failed', { item, error }, 0, 1);
+    }
+
+    return;
+  }
+
+  if (canApply()) {
+    loadTrashFolder();
+    await confirmRestoreComplete(item, parentFolderName);
+  }
+}
+
+function confirmRestoreComplete(item, name) {
+  return Fliplet.Modal.confirm({
+    title: 'Restore complete',
+    message: $('<span>').text(name).html() + ' restored',
+    buttons: {
+      cancel: { label: 'Go to folder', className: 'btn-default' },
+      confirm: { label: 'OK', className: 'btn-primary' }
+    }
+  }).then(function(result) {
+    if (!result) {
+      navigateToFolderItem($(item.element));
+      $newBtn.parent().show();
+    }
+  });
+}
+
+async function restoreTrashItems(items, canApply) {
+  const nested = navStack.length > 1 && items.find(item => item.parentId);
+
+  if (nested) {
+    await restoreParentFolder(nested, navStack[navStack.length - 1].name, canApply);
+
+    return;
+  }
+
+  const result = await runSelectedMediaAction('restore', items, canApply);
+
+  if (!canApply()) {
+    return;
+  }
+
+  if (result.failure) {
+    await showMediaActionError('Restore failed', result.failure, result.completed.length, items.length);
+  } else if (items.length === 1) {
+    await confirmRestoreComplete(items[0], items[0].name);
+  } else {
+    await Fliplet.Modal.alert({
+      title: 'Restore complete',
+      message: result.completed.length + ' items restored'
+    });
+  }
+
+  if (canApply()) {
+    await reloadMediaLocation(result.failure);
+  }
+}
+
+async function removeTrashItems(items, canApply) {
+  const confirmed = await Fliplet.Modal.confirm({
+    title: items.length === 1 ? 'Delete item forever?' : 'Delete ' + items.length + ' items forever?',
+    message: 'This cannot be undone.' + (items.some(item => item.type === 'folders')
+      ? ' Folder contents in Trash will also be permanently deleted.' : ''),
+    buttons: {
+      cancel: { label: 'Cancel', className: 'btn-default' },
+      confirm: { label: 'Delete forever', className: 'btn-danger' }
+    }
+  });
+
+  if (!confirmed || !canApply()) {
+    return;
+  }
+
+  const result = await runSelectedMediaAction('purge', items, canApply);
+
+  if (!canApply()) {
+    return;
+  }
+
+  if (result.failure) {
+    await showMediaActionError('Deletion failed', result.failure, result.completed.length, items.length);
+  } else {
+    await Fliplet.Modal.alert({
+      title: 'Deletion complete',
+      message: items.length === 1 ? $('<span>').text(items[0].name).html() + ' deleted'
+        : result.completed.length + ' items deleted'
+    });
+  }
+
+  if (canApply()) {
+    await reloadMediaLocation(result.failure);
+  }
+}
+
+function reloadMediaLocation(failure) {
+  if (isMediaRateLimit(failure)) {
+    // Keep the current result accurate without sending more requests.
+    return refreshMediaSearch(true);
+  }
+
+  if (isActiveSearch) {
+    return refreshMediaSearch();
+  }
+
+  const current = navStack[navStack.length - 1];
+
+  if (current && current.tempElement) {
+    return getFolderContents(current.tempElement, false, true);
+  }
+
+  if (currentFolderId) {
+    return getFolderContentsById(currentFolderId, 'folder', false, true);
+  }
+}
+
+async function moveMediaToTrash(items, canApply) {
+  const confirmed = await Fliplet.Modal.confirm({
+    message: generateDeleteMessage(items.map(item => item.element)),
+    buttons: {
+      cancel: { label: 'Cancel', className: 'btn-default' },
+      confirm: { label: 'OK', className: 'btn-danger' }
+    }
+  });
+
+  if (!confirmed || !canApply()) {
+    return;
+  }
+
+  const moved = await runSelectedMediaAction('trash', items, canApply);
+
+  if (!canApply()) {
+    return;
+  }
+
+  if (moved.failure) {
+    showMediaActionError('Move to Trash failed', moved.failure, moved.completed.length, items.length);
+
+    await reloadMediaLocation(moved.failure);
+
+    return;
+  }
+
+  const keepInTrash = await Fliplet.Modal.confirm({
+    title: 'Moved to Trash',
+    message: items.length === 1
+      ? 'You can access the deleted ' + (items[0].type === 'folders' ? 'folder' : 'file') + ' in <b>File manager > Trash</b>'
+      : 'You can access the deleted items in <b>File manager > Trash</b>',
+    buttons: {
+      cancel: { label: 'Undo', className: 'btn-default' },
+      confirm: { label: 'OK', className: 'btn-primary' }
+    }
+  });
+
+  if (!canApply()) {
+    return;
+  }
+
+  if (!keepInTrash) {
+    const restored = await runSelectedMediaAction('restore', moved.completed, canApply, false);
+
+    if (!canApply()) {
+      return;
+    }
+
+    if (restored.failure) {
+      await showMediaActionError('Restore failed', restored.failure, restored.completed.length, moved.completed.length);
+    } else {
+      Fliplet.Modal.alert({ message: items.length === 1 ? 'Item restored from Trash' : 'Items restored from Trash' });
+    }
+
+    if (canApply()) {
+      await reloadMediaLocation(restored.failure);
+    }
+
+    return;
+  }
+
+  await reloadMediaLocation();
+}
+
+async function handleMediaAction(event, handler) {
+  event.preventDefault();
+
+  if (mediaActionRunning) {
+    return;
+  }
+
+  const items = getMediaSelection();
+
+  if (!items.length) {
+    return;
+  }
+
+  const revision = mediaViewRevision;
+  const canApply = () => revision === mediaViewRevision;
+
+  mediaActionRunning = true;
+
+  try {
+    await handler(items, canApply);
+  } finally {
+    if (canApply()) {
+      showSpinner(false);
+    }
+
+    mediaActionRunning = false;
+  }
+}
+
 // Get folders and files depending on ID (Org, App, Folder) to add to the content area
-function getFolderContents(el, isRootFolder) {
+function getFolderContents(el, isRootFolder, keepRows = false) {
+  mediaViewRevision++;
+
   // Clear selection and side-actions from previous folder
   hideSideActions();
   $('.file-row').removeClass('active passive');
@@ -747,9 +906,9 @@ function getFolderContents(el, isRootFolder) {
     currentFolderId = el.attr('data-id');
   }
 
-  currentFolders = [];
-  currentFiles = [];
-  $folderContents.empty();
+  if (!keepRows) {
+    clearMediaRows();
+  }
 
   showSpinner(true);
 
@@ -762,10 +921,10 @@ function getFolderContents(el, isRootFolder) {
   };
 
   if (el.attr('data-type') === 'trash') {
-    return getTrashFilesData(filterFiles, filterFolders);
+    return getTrashFilesData(filterFiles, filterFolders, keepRows);
   }
 
-  return getFoldersData(options, filterFiles, filterFolders);
+  return getFoldersData(options, filterFiles, filterFolders, keepRows);
 }
 
 // Adds organization item template
@@ -791,7 +950,7 @@ function addOrganizations(organizations) {
   };
 
   backItem.back = function() {
-    getFolderContents(backItem.tempElement);
+    return getFolderContents(backItem.tempElement);
   };
 
   backItem.type = 'organizationId';
@@ -984,7 +1143,7 @@ function updateCheckboxStatus() {
 
   updateSingleSelectionUI(numberOfActiveRows);
 
-  if (numberOfRows === numberOfActiveRows) {
+  if (numberOfRows > 0 && numberOfRows === numberOfActiveRows) {
     $('.file-table-header input[type="checkbox"]').prop('checked', true);
   } else {
     $('.file-table-header input[type="checkbox"]').prop('checked', false);
@@ -1123,7 +1282,7 @@ function resetUpTo(element) {
   };
 
   backItem.back = function() {
-    getFolderContents(backItem.tempElement);
+    return getFolderContents(backItem.tempElement);
   };
 
   // Set app context before updatePaths so breadcrumb dropdown includes access rules
@@ -1146,11 +1305,17 @@ function resetToTop() {
   updatePaths();
 }
 
-function getFoldersData(options, filterFiles, filterFolders) {
+function getFoldersData(options, filterFiles, filterFolders, keepRows) {
+  var revision = mediaViewRevision;
+
   return Fliplet.Media.Folders.get(options).then(function(response) {
-    if (!$folderContents.is(':empty')) {
+    if (revision !== mediaViewRevision || (!keepRows && !$folderContents.is(':empty'))) {
       // Content already rendered from a recent request. Do nothing.
       return;
+    }
+
+    if (keepRows) {
+      clearMediaRows();
     }
 
     if (response.files.length === 0 && response.folders.length === 0) {
@@ -1183,20 +1348,33 @@ function getFoldersData(options, filterFiles, filterFolders) {
 
       renderList();
     }
-  }, function() {
-    $('.empty-state').addClass('active');
-  }).then(function() {
-    showSpinner(false);
-  }).catch(function(err) {
-    showSpinner(false);
-    Fliplet.Modal.alert({
-      message: Fliplet.parseError(err)
-    });
+  }).catch(function(error) {
+    if (revision === mediaViewRevision) {
+      if (keepRows) {
+        showMediaRefreshError(error);
+      } else {
+        $('.empty-state').addClass('active');
+      }
+    }
+  }).finally(function() {
+    if (revision === mediaViewRevision) {
+      showSpinner(false);
+    }
   });
 }
 
-function getTrashFilesData(filterFiles, filterFolders) {
-  Fliplet.API.request('v1/media/deleted').then(function(result) {
+function getTrashFilesData(filterFiles, filterFolders, keepRows) {
+  var revision = mediaViewRevision;
+
+  return Fliplet.API.request('v1/media/deleted').then(function(result) {
+    if (revision !== mediaViewRevision) {
+      return;
+    }
+
+    if (keepRows) {
+      clearMediaRows();
+    }
+
     if (result.files.length === 0 && result.folders.length === 0) {
       $selectAllCheckbox.addClass('active');
       $('.empty-state').addClass('active');
@@ -1224,6 +1402,12 @@ function getTrashFilesData(filterFiles, filterFolders) {
     }
 
     showSpinner(false);
+  }).catch(function(error) {
+    if (revision === mediaViewRevision) {
+      showSpinner(false);
+
+      showMediaRefreshError(error);
+    }
   });
 }
 
@@ -1391,7 +1575,8 @@ function insertItem(item, isFolder) {
   renderItem(item, isFolder, insertIndex);
 }
 
-function search(type, term) {
+function search(type, term, pageNumber) {
+  var revision = ++mediaViewRevision;
   var query = {
     name: term
   };
@@ -1426,15 +1611,16 @@ function search(type, term) {
   isActiveSearch = true;
 
   return Fliplet.Media.Folders.search(query).then(function(result) {
-    if (isActiveSearch) {
+    if (isActiveSearch && revision === mediaViewRevision) {
       currentSearchResult = result;
-      renderSearchResult(result, type);
+      renderSearchResult(result, type, pageNumber);
     }
   });
 }
 
-function renderSearchResult(result, searchType) {
+function renderSearchResult(result, searchType, pageNumber) {
   enableSearchState();
+  removePagination();
 
   if (!result || !result.length) {
     showNothingFoundAlert(true);
@@ -1483,7 +1669,9 @@ function renderSearchResult(result, searchType) {
   $pagination.pagination({
     dataSource: result,
     pageSize: 10,
+    pageNumber: Math.min(pageNumber || 1, Math.max(1, Math.ceil(result.length / 10))),
     callback: function(data) {
+      mediaViewRevision++;
       $folderContents.empty();
       currentFolders = [];
       currentFiles = [];
@@ -1603,7 +1791,7 @@ function updateBreadcrumbsBySearchItem(item) {
       name: parent.name,
       type: 'folderId',
       back: function() {
-        getFolderContentsById(parent.id, 'folder');
+        return getFolderContentsById(parent.id, 'folder');
       }
     });
   };
@@ -1616,14 +1804,20 @@ function updateBreadcrumbsBySearchItem(item) {
 
 function enableSearchState() {
   $folderContents.empty();
+
+  if (!$fileTable.hasClass('search-result')) {
+    beforeSearchNavStack = navStack;
+  }
+
   $fileTable.addClass('search-result');
   $newBtn.prop('disabled', true);
   $searchTermClearBtn.removeClass('hide');
   showNothingFoundAlert(false);
-  beforeSearchNavStack = navStack;
 }
 
 function disableSearchState() {
+  mediaViewRevision++;
+
   isActiveSearch = false;
   $fileTable.removeClass('search-result');
   $searchTerm.val('');
@@ -2030,37 +2224,10 @@ $('.file-manager-wrapper')
     loadTrashFolder();
   })
   .on('click', '[restore-action]', function(event) {
-    event.preventDefault();
-
-    var $items = $('.file-row.active');
-
-    restoreTrashItems($items);
+    handleMediaAction(event, restoreTrashItems);
   })
   .on('click', '[file-remove-trash]', function(event) {
-    event.preventDefault();
-
-    var $items = $('.file-row.active');
-
-    Fliplet.Modal.confirm({
-      title: 'Delete items',
-      message: 'The action will delete '
-        + ($items.length > 1 ? $items.length + ' files' : 'the file')
-        + ' forever and it can not be undone.',
-      buttons: {
-        cancel: {
-          label: 'Cancel',
-          className: 'btn-default'
-        },
-        confirm: {
-          label: 'OK',
-          className: 'btn-danger'
-        }
-      }
-    }).then(function(confirmAlert) {
-      if (confirmAlert) {
-        removeTrashItems($items);
-      }
-    });
+    handleMediaAction(event, removeTrashItems);
   })
   .on('click', '.dropdown-menu-holder [data-browse-folder]', function() {
     deletedOnly = false;
@@ -2201,118 +2368,8 @@ $('.file-manager-wrapper')
   .on('change', '.file-table-header input[type="checkbox"]', function() {
     toggleAll($(this));
   })
-  .on('click', '[delete-action]', function() {
-    var items = $('.file-row.active');
-
-    Fliplet.Modal.confirm({
-      message: generateDeleteMessage(items),
-      buttons: {
-        cancel: {
-          label: 'Cancel',
-          className: 'btn-default'
-        },
-        confirm: {
-          label: 'OK',
-          className: 'btn-danger'
-        }
-      }
-    }).then(function(result) {
-      if (result) {
-        var itemsToDelete = [];
-        var itemType;
-
-        showSpinner(true);
-
-        $(items).each(function() {
-          var $element = $(this);
-          var itemID = Number($element.attr('data-id'));
-
-          itemType = $element.attr('data-file-type');
-
-          var deletionItemMethod = itemType === 'folder'
-            ? 'Folders'
-            : 'Files';
-
-          itemsToDelete.push(Fliplet.Media[deletionItemMethod].delete(itemID));
-        });
-
-        Promise.all(itemsToDelete).then(function() {
-          showSpinner(false);
-          updateCheckboxStatus();
-
-          var deletionMessage = itemsToDelete.length === 1
-            ? 'You can access the deleted ' + itemType + ' in <b>File manager > Trash</b>'
-            : 'You can access the deleted items in <b>File manager > Trash</b>';
-
-          Fliplet.Modal.confirm({
-            title: 'Moved to Trash',
-            message: deletionMessage,
-            buttons: {
-              cancel: {
-                label: 'Undo',
-                className: 'btn-default'
-              },
-              confirm: {
-                label: 'OK',
-                className: 'btn-primary'
-              }
-            }
-          }).then(function(deleteResult) {
-            if (!deleteResult) {
-              restoreTrashItems(items).then(function() {
-                Fliplet.Modal.alert({
-                  message: itemsToDelete.length === 1
-                    ?  itemType + ' restored from Trash'
-                    : 'items restored from Trash'
-                });
-              }).catch(function(err) {
-                Fliplet.Modal.confirm({
-                  title: itemsToDelete.length === 1
-                    ?  itemType + ' restore failed'
-                    : 'items restore failed',
-                  message: Fliplet.parseError(err)
-                });
-              });
-
-              return;
-            }
-
-            $('.file-table-header input[type="checkbox"]').prop('checked', false);
-
-            $(items).each(function() {
-              var $element = $(this);
-              var itemID = Number($element.attr('data-id'));
-
-              Fliplet.Utils.remove(itemType === 'folder'
-                ? currentFolders
-                : currentFiles, function(item) {
-                return item.id === itemID;
-              });
-
-              $element.remove();
-            });
-
-            if (!currentFolders.length && !currentFiles.length) {
-              $('.empty-state').addClass('active');
-            }
-          });
-
-          return updateAppMetrics(currentAppId);
-        }).then(function() {
-          toggleStorageUsage();
-        }).catch(function(err) {
-          showSpinner(false);
-
-          Fliplet.Modal.alert({
-            message: Fliplet.parseError(err)
-          });
-        });
-      }
-
-      return updateAppMetrics(currentAppId);
-    }).then(function() {
-      toggleStorageUsage();
-    });
+  .on('click', '[delete-action]', function(event) {
+    handleMediaAction(event, moveMediaToTrash);
   })
   .on('click', '[download-action]', function() {
     var items = $('.file-row.active');
@@ -2617,4 +2674,8 @@ $('.file-manager-wrapper')
 */
 
 // INIT //
+window.addEventListener('pagehide', function() {
+  mediaViewRevision++;
+});
+
 getOrganizationsList();
