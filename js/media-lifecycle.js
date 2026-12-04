@@ -80,6 +80,32 @@
     return { completed: Array.from(completed), failure };
   }
 
+  function removeCompletedSearchRows(rows, folderIds, fileIds, includeDescendants) {
+    return rows.filter(function(item) {
+      const isFolder = item.type === 'folder';
+
+      if ((isFolder ? folderIds : fileIds).has(Number(item.id))) {
+        return false;
+      }
+
+      if (!includeDescendants) {
+        return true;
+      }
+
+      if (folderIds.has(Number(isFolder ? item.parentId : item.mediaFolderId))) {
+        return false;
+      }
+
+      for (let parent = item.parentFolder; parent; parent = parent.parentFolder) {
+        if (folderIds.has(Number(parent.id))) {
+          return false;
+        }
+      }
+
+      return true;
+    });
+  }
+
   function getRateLimitMessage(error, completed, total, now = Date.now()) {
     if (!error || Number(error.status) !== 429) {
       return;
@@ -95,5 +121,5 @@
     return completed + ' of ' + total + ' selected items completed. Try the remaining items ' + retryDelay + '.';
   }
 
-  window.FileManagerLifecycle = { runMediaActions, getRateLimitMessage };
+  window.FileManagerLifecycle = { runMediaActions, removeCompletedSearchRows, getRateLimitMessage };
 }());

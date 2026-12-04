@@ -493,9 +493,12 @@ function removeMediaRows(items, action) {
   items.forEach(item => $(item.element).remove());
 
   if (isActiveSearch && currentSearchResult) {
-    currentSearchResult = currentSearchResult.filter(item => {
-      return !(item.type === 'folder' ? folderIds : fileIds).has(Number(item.id));
-    });
+    currentSearchResult = window.FileManagerLifecycle.removeCompletedSearchRows(
+      currentSearchResult,
+      folderIds,
+      fileIds,
+      action === 'purge'
+    );
   }
 }
 

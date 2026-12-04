@@ -9,7 +9,7 @@ const window = {};
 
 runInNewContext(source, { window });
 
-const { getRateLimitMessage, runMediaActions } = window.FileManagerLifecycle;
+const { getRateLimitMessage, removeCompletedSearchRows, runMediaActions } = window.FileManagerLifecycle;
 
 function deferred() {
   let resolve;
@@ -199,6 +199,25 @@ test('sequences related selections in the right order for restore and soft delet
 
     assert.deepEqual(started, expected);
   }
+});
+
+test('removes off-page purged descendants from cached search without removing unrelated matches', () => {
+  const parent = { id: 1, type: 'folder' };
+  const sameIdFile = { id: 1, type: 'file' };
+  const deletedFile = { id: 2, type: 'file' };
+  const unrelated = { id: 3, type: 'folder' };
+  const offPageFolder = { id: 4, type: 'folder', parentId: 1 };
+  const offPageFile = { id: 5, type: 'file', mediaFolderId: 4, parentFolder: {
+    id: 4, parentFolder: { id: 1 }
+  } };
+  const results = [parent, sameIdFile, deletedFile, unrelated, offPageFolder, offPageFile];
+  const folderIds = new Set([1]);
+  const fileIds = new Set([2]);
+
+  assert.deepEqual(removeCompletedSearchRows(results, folderIds, fileIds, true), [sameIdFile, unrelated]);
+  assert.deepEqual(removeCompletedSearchRows(results, folderIds, fileIds, false), [
+    sameIdFile, unrelated, offPageFolder, offPageFile
+  ]);
 });
 
 test('gives the completed count and retry time for both 429 response shapes', () => {
