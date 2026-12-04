@@ -735,13 +735,16 @@ async function moveMediaToTrash(items, canApply) {
     return;
   }
 
-  const moved = await runSelectedMediaAction('trash', items, canApply);
+  // Keep the existing rows until the user chooses whether to undo the move.
+  const moved = await runSelectedMediaAction('trash', items, canApply, false);
 
   if (!canApply()) {
     return;
   }
 
   if (moved.failure) {
+    removeMediaRows(moved.completed, 'trash');
+    updateCheckboxStatus();
     showMediaActionError('Move to Trash failed', moved.failure, moved.completed.length, items.length);
 
     await reloadMediaLocation(moved.failure);
@@ -771,6 +774,10 @@ async function moveMediaToTrash(items, canApply) {
       return;
     }
 
+    const restoredItems = new Set(restored.completed);
+    removeMediaRows(moved.completed.filter(item => !restoredItems.has(item)), 'trash');
+    updateCheckboxStatus();
+
     if (restored.failure) {
       await showMediaActionError('Restore failed', restored.failure, restored.completed.length, moved.completed.length);
     } else {
@@ -784,6 +791,8 @@ async function moveMediaToTrash(items, canApply) {
     return;
   }
 
+  removeMediaRows(moved.completed, 'trash');
+  updateCheckboxStatus();
   await reloadMediaLocation();
 }
 
@@ -2535,11 +2544,11 @@ $('.file-manager-wrapper')
       updateBreadcrumbsBySearchItem(item.parentFolder || item);
     }
 
-    getFolderContentsById(parentId, type, true);
-
     removeSelection();
     hideSideActions();
     disableSearchState();
+
+    getFolderContentsById(parentId, type, true);
   })
   .on('change', '.search-type', function() {
     if (!$searchTerm.val()) {
