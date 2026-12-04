@@ -70,6 +70,7 @@ for (const action of ['trash', 'restore']) {
     await new Promise(resolve => setImmediate(resolve));
     assert.deepEqual(started, [1, 2]);
     requests[0].resolve();
+
     const result = await run;
 
     assert.deepEqual(started, [1, 2]);
@@ -116,6 +117,7 @@ test('does not dispatch a file after a folder restore fails', async() => {
 
   assert.deepEqual(started, [1]);
   pending.reject(failure);
+
   const result = await run;
 
   assert.deepEqual(started, [1]);
@@ -141,6 +143,7 @@ test('permanent deletion runs one at a time and stops after the first failure', 
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(started, [1, 2]);
   pending[1].reject(failure);
+
   const result = await run;
 
   assert.deepEqual(started, [1, 2]);
