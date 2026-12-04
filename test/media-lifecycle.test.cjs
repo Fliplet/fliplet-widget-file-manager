@@ -27,7 +27,7 @@ function media(id, type = 'files', parentIds = []) {
   return { id, type, parentIds };
 }
 
-test('waits for both independent requests before starting the next pair', async () => {
+test('waits for both independent requests before starting the next pair', async() => {
   const pending = [deferred(), deferred(), deferred()];
   const started = [];
   const items = [media(1), media(2), media(3)];
@@ -45,6 +45,7 @@ test('waits for both independent requests before starting the next pair', async 
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(started, [1, 2, 3]);
   pending[2].resolve();
+
   const result = await run;
 
   assert.equal(result.completed.length, 3);
@@ -52,7 +53,7 @@ test('waits for both independent requests before starting the next pair', async 
 });
 
 for (const action of ['trash', 'restore']) {
-  test(action + ' keeps the first error and reports a peer that finishes', async () => {
+  test(action + ' keeps the first error and reports a peer that finishes', async() => {
     const requests = [deferred(), deferred()];
     const started = [];
     const updated = [];
@@ -79,7 +80,7 @@ for (const action of ['trash', 'restore']) {
   });
 }
 
-test('runs folder restores alone and keeps the ready file order', async () => {
+test('runs folder restores alone and keeps the ready file order', async() => {
   const items = [media(1), media(2, 'folders'), media(3), media(4)];
   const pending = items.map(deferred);
   const started = [];
@@ -101,7 +102,7 @@ test('runs folder restores alone and keeps the ready file order', async () => {
   assert.equal((await run).completed.length, 4);
 });
 
-test('does not dispatch a file after a folder restore fails', async () => {
+test('does not dispatch a file after a folder restore fails', async() => {
   const folder = media(1, 'folders');
   const items = [folder, media(2), media(3)];
   const pending = deferred();
@@ -123,7 +124,7 @@ test('does not dispatch a file after a folder restore fails', async () => {
   assert.equal(result.failure.error, failure);
 });
 
-test('permanent deletion runs one at a time and stops after the first failure', async () => {
+test('permanent deletion runs one at a time and stops after the first failure', async() => {
   const items = [media(1), media(2, 'folders'), media(3)];
   const pending = [deferred(), deferred()];
   const started = [];
@@ -149,7 +150,7 @@ test('permanent deletion runs one at a time and stops after the first failure', 
   assert.equal(result.failure.error, failure);
 });
 
-test('does not continue after the active listing changes', async () => {
+test('does not continue after the active listing changes', async() => {
   let current = true;
   const pending = [deferred(), deferred()];
   const started = [];
@@ -170,7 +171,7 @@ test('does not continue after the active listing changes', async () => {
   assert.deepEqual(updated, []);
 });
 
-test('permanently deleting a selected folder covers its selected descendants only', async () => {
+test('permanently deleting a selected folder covers its selected descendants only', async() => {
   const fileWithSameId = media(1);
   const folder = media(1, 'folders');
   const child = media(2, 'files', [1]);
@@ -185,7 +186,7 @@ test('permanently deleting a selected folder covers its selected descendants onl
   assert.equal(result.completed.length, 4);
 });
 
-test('sequences related selections in the right order for restore and soft delete', async () => {
+test('sequences related selections in the right order for restore and soft delete', async() => {
   const folder = media(1, 'folders');
   const child = media(2, 'files', [1]);
   const peer = media(3);
