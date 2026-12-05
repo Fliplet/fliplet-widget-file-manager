@@ -22,6 +22,7 @@
       "vendor/tether.min.js",
       "vendor/paginationjs/pagination.css",
       "vendor/paginationjs/pagination.min.js",
+      "js/media-lifecycle.js",
       "js/interface.js",
       "js/security-rules.js",
       "css/interface.css",
