@@ -483,7 +483,12 @@
                 <li><a href="#" data-preconfigured-rule="5">Deny access</a></li>
               </ul>
             </div>
-            <a href="#" class="btn btn-secondary btn-save-rules">Save &amp; Apply</a>
+            <button type="button" class="btn btn-secondary btn-save-rules" disabled>Save &amp; Apply</button>
+          </div>
+
+          <div class="callout callout-warning" id="security-policy-status" role="status" style="display: none;">
+            <p></p>
+            <button type="button" class="btn btn-default btn-sm" data-reload-security-rules style="display: none;">Reload rules</button>
           </div>
 
           <!-- Inheritance banner -->
