@@ -37,34 +37,51 @@ function createPanel(handleRequest) {
       prepend() { return this; },
       remove() { return this; },
       empty() { return this.html(''); },
-      append(value) { content += value; return this; },
+      append(value) {
+        content += value;
+
+        return this;
+      },
       html(value) {
         if (value === undefined) return content;
         content = value;
+
         return this;
       },
       text(value) { return this.html(value); },
       data(key, value) {
         if (value === undefined) return data.get(key);
         data.set(key, value);
+
         return this;
       },
       prop(key, value) {
         if (value === undefined) return properties.get(key);
         properties.set(key, value);
+
         return this;
       },
       hasClass: name => classes.has(name),
-      addClass(name) { classes.add(name); return this; },
-      removeClass(name) { classes.delete(name); return this; },
-      toggleClass(name, active) { return active ? this.addClass(name) : this.removeClass(name); },
+      addClass(name) {
+        classes.add(name);
+
+        return this;
+      },
+      removeClass(name) {
+        classes.delete(name);
+
+        return this;
+      },
+      toggleClass(name, active) { return active ? this.addClass(name) : this.removeClass(name); }
     };
 
     elements.set(selector, result);
+
     return result;
   }
 
   element.fn = {};
+
   const Fliplet = {
     Env: { get: key => key === 'appId' ? appId : undefined },
     API: {
@@ -72,19 +89,20 @@ function createPanel(handleRequest) {
         const request = JSON.parse(JSON.stringify(options));
 
         requests.push(request);
+
         return Promise.resolve().then(() => handleRequest(request));
-      },
+      }
     },
     Modal: {
       confirm: () => Promise.resolve(confirmations.shift()),
-      alert: message => modalMessages.push(message),
-    },
+      alert: message => modalMessages.push(message)
+    }
   };
 
   runInNewContext(source, {
     $: element, document, window, Fliplet, console,
     MutationObserver: class {},
-    setTimeout() {},
+    setTimeout() {}
   });
 
   window.FileSecurityRules.init({ appRoleId: 1, orgRoleId: 1, organizationId: 18 });
@@ -101,8 +119,9 @@ function createPanel(handleRequest) {
       const button = element(control);
 
       Object.entries(data).forEach(([key, value]) => button.data(key, value));
+
       return handlers.get(selector).call(control, { preventDefault() {} });
-    },
+    }
   };
 }
 
@@ -115,7 +134,7 @@ function snapshot(revision, rules) {
     storedRules: rules,
     rawEffectiveRules: rules,
     policyRevision: revision,
-    inheritedFrom: { type: 'self' },
+    inheritedFrom: { type: 'self' }
   };
 }
 
@@ -132,8 +151,10 @@ test('saves the exact open-panel revision and keeps disabled rules', async() => 
   const panel = createPanel(request => {
     if (request.method === 'PUT') {
       rules = request.data.accessRules;
+
       return { accessRules: rules };
     }
+
     return snapshot('folder-revision', rules);
   });
 
@@ -149,10 +170,10 @@ test('saves the exact open-panel revision and keeps disabled rules', async() => 
       method: 'PUT',
       data: {
         accessRules: [disabledRead, { allow: 'loggedIn', type: ['create'], enabled: true, appId: null }],
-        expectedPolicyRevision: 'folder-revision',
-      },
+        expectedPolicyRevision: 'folder-revision'
+      }
     },
-    { url: 'v1/media/folders/8/accessRules', cache: false },
+    { url: 'v1/media/folders/8/accessRules', cache: false }
   ]);
   assert.equal(panel.modalMessages[0].title, 'Rules saved');
 });
@@ -163,7 +184,9 @@ test('keeps a conflicted draft until the user chooses to reload', async() => {
     if (request.method === 'PUT') {
       return Promise.reject({ status: 409, responseJSON: { error: 'MEDIA_POLICY_CHANGED' } });
     }
+
     reads++;
+
     return reads === 1 ? snapshot('old', [disabledRead]) : snapshot('new', [signedInRead]);
   });
 
@@ -206,10 +229,12 @@ test('an earlier panel response cannot replace the active snapshot', async() => 
   const first = new Promise(resolve => { releaseFirst = resolve; });
   const panel = createPanel(request => {
     if (request.method === 'PUT') return { accessRules: request.data.accessRules };
+
     return request.url.includes('/folders/8/') ? first : snapshot('file-revision', []);
   });
 
   const previous = panel.open('folder', 8, 'Staff');
+
   await panel.open('file', 9, 'Logo');
   releaseFirst(snapshot('folder-revision', [disabledRead]));
   await previous;
@@ -242,6 +267,7 @@ test('a completed write leaves a different open panel and its revision intact', 
   const panel = createPanel(request => {
     if (request.method === 'PUT' && request.url.includes('/files/')) return writeResult;
     if (request.method === 'PUT') return { accessRules: request.data.accessRules };
+
     return request.url.includes('/files/') ? snapshot('file-revision', []) : snapshot('org-revision', []);
   });
 
