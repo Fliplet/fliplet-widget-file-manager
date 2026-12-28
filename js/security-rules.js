@@ -64,7 +64,13 @@
     }
 
     if (type === 'folder' && String(id) === 'root') {
-      return 'v1/media/apps/' + getAppId() + '/accessRules';
+      const app = getAppId();
+
+      if (app) return 'v1/media/apps/' + app + '/accessRules';
+
+      const org = getOrganizationId();
+
+      return org ? getAccessRulesUrl('organization', org) : null;
     }
 
     if (type === 'folder') {
@@ -99,13 +105,14 @@
     });
   }
 
-  function saveAccessRules(type, id, rules) {
-    const url = getAccessRulesUrl(type, id);
-
+  function saveAccessRules(target, rules) {
     return Fliplet.API.request({
-      url: url,
+      url: target.url + '/guarded',
       method: 'PUT',
-      data: { accessRules: rules.length > 0 ? rules : null }
+      data: {
+        accessRules: rules.length > 0 ? rules : null,
+        expectedPolicyRevision: target.policyRevision
+      }
     });
   }
 
@@ -146,7 +153,7 @@
   // STATE
   // -----------------------------------------
 
-  let currentSecurityTarget = null; // { type: 'folder'|'file', id: string, name: string }
+  let currentSecurityTarget = null; // Active panel and its policy snapshot
   let currentRules = [];           // Working copy of rules being edited
   let savedRules = [];             // Last saved state (to detect changes)
   let hasUnsavedChanges = false;
@@ -196,12 +203,7 @@
     };
   }
 
-  /**
-   * Get effective rules for the current draft state.
-   * When currentRules is empty but the item originally had own rules,
-   * the cache still shows inheritedFrom: null. This function uses
-   * the stored server response to simulate inheritance preview.
-   */
+  /** Get the effective rules shown for the current draft. */
   function getDraftEffective() {
     if (currentRules.length > 0) {
       return { rules: currentRules.slice(), inheritedFrom: null };
@@ -213,11 +215,6 @@
         rules: serverEffectiveRules.slice(),
         inheritedFrom: serverInheritedFrom
       };
-    }
-
-    // Fall back to cache
-    if (currentSecurityTarget) {
-      return getEffectiveFromCache(currentSecurityTarget.type, currentSecurityTarget.id);
     }
 
     return { rules: [], inheritedFrom: null };
@@ -638,7 +635,8 @@
   }
 
   function openSecurityPanel(type, id, name) {
-    currentSecurityTarget = { type: type, id: String(id), name: name || '' };
+    const target = setPanelTarget(type, id, name);
+
     panelContextStack = [];
 
     const $overlay = $('#security-panel-overlay');
@@ -655,7 +653,7 @@
     $overlay.addClass('active');
 
     setTimeout(function() {
-      $overlay.addClass('visible');
+      if (currentSecurityTarget === target) $overlay.addClass('visible');
     }, 10);
 
     $('body').css('overflow', 'hidden');
@@ -677,51 +675,103 @@
       $panel.find('.security-rules-toolbar').show();
     }
 
-    // Fetch rules from API
-    fetchAccessRules(type, currentSecurityTarget.id).then(function(response) {
-      const own = (response.accessRules || []).slice();
-      const effective = {
-        rules: own.length > 0 ? own : (response.effectiveRules || []).slice(),
-        inheritedFrom: response.inheritedFrom || null
-      };
+    return loadPanelRules(target);
+  }
 
-      currentRules = own.slice();
-      savedRules = JSON.parse(JSON.stringify(own));
-      hasUnsavedChanges = false;
-      serverInheritedFrom = response.inheritedFrom || null;
-      serverEffectiveRules = (response.effectiveRules || []).slice();
+  function setPanelTarget(type, id, name) {
+    const target = { type: type, id: String(id), name: name || '', url: getAccessRulesUrl(type, id) };
 
-      renderInheritanceBanner(own, effective);
+    currentSecurityTarget = target;
+    currentRules = [];
+    savedRules = [];
+    serverInheritedFrom = null;
+    serverEffectiveRules = [];
+    $('#security-panel-inheritance').empty();
+    $('#security-rules-list, #security-inherited-rules').hide();
+    updateSaveButton();
 
+    return target;
+  }
+
+  function showPolicyStatus(message, canReload) {
+    const $status = $('#security-policy-status');
+
+    $status.find('p').text(message);
+    $status.find('[data-reload-security-rules]').toggle(Boolean(canReload));
+    $status.toggle(Boolean(message));
+  }
+
+  async function loadPanelRules(target) {
+    if (currentSecurityTarget !== target || target.loading || target.saving) return;
+
+    target.policyRevision = null;
+    target.loading = true;
+    updateSaveButton();
+    showPolicyStatus('Loading access rules…');
+
+    try {
+      if (!target.url) throw new Error('Missing access rules target');
+
+      // Read the rules and revision together. Badge requests use a separate cache.
+      const response = await Fliplet.API.request({ url: target.url, cache: false });
+
+      if (currentSecurityTarget !== target) return;
+
+      const hasStoredRules = response.storedRules === null || Array.isArray(response.storedRules);
+      const own = (hasStoredRules ? response.storedRules : response.accessRules) || [];
+
+      if (hasStoredRules && typeof response.policyRevision === 'string' && response.policyRevision) {
+        target.policyRevision = response.policyRevision;
+      }
+
+      savedRules = own;
+      currentRules = JSON.parse(JSON.stringify(own));
+      serverInheritedFrom = response.inheritedFrom?.type === 'self' ? null : response.inheritedFrom;
+      serverEffectiveRules = response.rawEffectiveRules || response.effectiveRules || [];
+
+      const effective = getDraftEffective();
+
+      $('#security-rules-list').show();
       renderRulesTable();
-      renderInheritedRules(own, effective);
-      updateSaveButton();
-    }).catch(function(err) {
+      renderInheritanceBanner(currentRules, effective);
+      renderInheritedRules(currentRules, effective);
+      showPanelState('list');
+      showPolicyStatus(!target.policyRevision && canEditRules()
+        ? 'The current rules are visible, but changes cannot be saved until the server provides a policy revision.'
+        : '', !target.policyRevision);
+    } catch (err) {
+      if (currentSecurityTarget !== target) return;
+
+      target.policyRevision = null;
       console.error('[FileSecurityRules] Failed to fetch access rules:', err);
+      showPolicyStatus('Could not load the latest access rules. Reload the rules to continue.', true);
+    } finally {
+      target.loading = false;
+      if (currentSecurityTarget === target) updateSaveButton();
+    }
+  }
 
-      currentRules = [];
-      savedRules = [];
-      hasUnsavedChanges = false;
+  function confirmDiscardRules(target, action) {
+    if (!hasUnsavedChanges) {
+      action();
+      return;
+    }
 
-      renderInheritanceBanner([], { rules: [], inheritedFrom: null });
-
-      renderRulesTable();
-      renderInheritedRules([], { rules: [], inheritedFrom: null });
-      updateSaveButton();
+    Fliplet.Modal.confirm({
+      title: 'Unsaved changes',
+      message: 'Discard your unsaved access-rule changes?'
+    }).then(function(result) {
+      if (result && currentSecurityTarget === target) action();
     });
   }
 
   function closeSecurityPanel(force) {
-    if (hasUnsavedChanges && !force) {
-      Fliplet.Modal.confirm({
-        title: 'Unsaved changes',
-        message: 'You have unsaved changes. Discard them?'
-      }).then(function(result) {
-        if (result) {
-          closeSecurityPanel(true);
-        }
-      });
+    if (currentSecurityTarget?.saving) return;
 
+    if (hasUnsavedChanges && !force) {
+      confirmDiscardRules(currentSecurityTarget, function() {
+        closeSecurityPanel(true);
+      });
       return;
     }
 
@@ -730,6 +780,8 @@
     $overlay.removeClass('visible');
 
     setTimeout(function() {
+      if (currentSecurityTarget) return;
+
       $overlay.removeClass('active');
       $('body').css('overflow', '');
     }, 500);
@@ -739,7 +791,10 @@
     hasUnsavedChanges = false;
     panelContextStack = [];
 
-    // Refresh badges and sidebar after closing (catches saves made during session)
+    refreshSecurityIndicators();
+  }
+
+  function refreshSecurityIndicators() {
     clearCache();
     updateSecurityBadges();
 
@@ -784,7 +839,7 @@
    * without closing/reopening the overlay or navigating the file manager.
    */
   function switchPanelContext(type, id, name) {
-    currentSecurityTarget = { type: type, id: String(id), name: name || '' };
+    const target = setPanelTarget(type, id, name);
 
     const $overlay = $('#security-panel-overlay');
     const $panel = $overlay.find('.security-panel');
@@ -804,27 +859,7 @@
     // Update breadcrumbs to reflect the new context
     renderPanelPath($panel);
 
-    fetchAccessRules(type, currentSecurityTarget.id).then(function(response) {
-      const own = (response.accessRules || []).slice();
-      const effective = {
-        rules: own.length > 0 ? own : (response.effectiveRules || []).slice(),
-        inheritedFrom: response.inheritedFrom || null
-      };
-
-      currentRules = own.slice();
-      savedRules = JSON.parse(JSON.stringify(own));
-      hasUnsavedChanges = false;
-      serverInheritedFrom = response.inheritedFrom || null;
-      serverEffectiveRules = (response.effectiveRules || []).slice();
-
-      renderInheritanceBanner(own, effective);
-      renderRulesTable();
-      renderInheritedRules(own, effective);
-      updateSaveButton();
-      showPanelState('list');
-    }).catch(function(err) {
-      console.error('[FileSecurityRules] Failed to fetch rules for context switch:', err);
-    });
+    return loadPanelRules(target);
   }
 
   function renderInheritanceBanner(own, effective) {
@@ -1083,17 +1118,22 @@
     }
   }
 
+  function canSavePanel(target) {
+    return target && target === currentSecurityTarget && canEditRules()
+      && target.policyRevision && target.url === getAccessRulesUrl(target.type, target.id)
+      && !target.loading && !target.saving && hasUnsavedChanges;
+  }
+
   function updateSaveButton() {
-    const $btn = $('.btn-save-rules');
-    const changed = JSON.stringify(currentRules) !== JSON.stringify(savedRules);
+    hasUnsavedChanges = JSON.stringify(currentRules) !== JSON.stringify(savedRules);
 
-    hasUnsavedChanges = changed;
+    const busy = Boolean(currentSecurityTarget?.loading || currentSecurityTarget?.saving);
 
-    if (changed) {
-      $btn.addClass('has-changes');
-    } else {
-      $btn.removeClass('has-changes');
-    }
+    $('.btn-save-rules').toggleClass('has-changes', hasUnsavedChanges)
+      .prop('disabled', !canSavePanel(currentSecurityTarget));
+    $('.security-rules-toolbar .dropdown-toggle').prop('disabled', busy || !currentSecurityTarget?.policyRevision);
+    $('#security-rules-list, #security-inherited-rules, #configure-file-rule, .panel-context-back')
+      .prop('inert', busy);
   }
 
   // -----------------------------------------
@@ -1702,106 +1742,69 @@
   // EVENT HANDLERS
   // -----------------------------------------
 
-  function performSave() {
-    if (!currentSecurityTarget) return;
+  async function performSave(target, rules) {
+    if (!canSavePanel(target) || JSON.stringify(currentRules) !== JSON.stringify(rules)) return;
 
-    const target = currentSecurityTarget;
+    target.saving = true;
+    updateSaveButton();
 
-    saveAccessRules(target.type, target.id, currentRules).then(function() {
-      savedRules = JSON.parse(JSON.stringify(currentRules));
-      hasUnsavedChanges = false;
-      updateSaveButton();
+    try {
+      await saveAccessRules(target, rules);
+    } catch (err) {
+      if (currentSecurityTarget !== target) return;
 
-      // Re-fetch and re-render the overlay panel to reflect inheritance changes
-      fetchAccessRules(target.type, target.id).then(function(response) {
-        const own = (response.accessRules || []).slice();
-        const effective = {
-          rules: own.length > 0 ? own : (response.effectiveRules || []).slice(),
-          inheritedFrom: response.inheritedFrom || null
-        };
+      if (err?.status === 409 && err.responseJSON?.error === 'MEDIA_POLICY_CHANGED') {
+        target.policyRevision = null;
+        showPolicyStatus('Access rules changed while you were editing. Your draft is still here. Reload the latest rules before making changes again.', true);
+        return;
+      }
 
-        currentRules = own.slice();
-        savedRules = JSON.parse(JSON.stringify(own));
-        serverInheritedFrom = response.inheritedFrom || null;
-        serverEffectiveRules = (response.effectiveRules || []).slice();
+      console.error('[FileSecurityRules] Failed to save access rules:', err);
+      const denied = err?.status === 403;
 
-        renderInheritanceBanner(own, effective);
-        renderRulesTable();
-        renderInheritedRules(own, effective);
-        updateSaveButton();
-
-        // Update panel path with current children count
-        const $panel = $('#security-panel-overlay .security-panel');
-
-        renderPanelPath($panel);
-
-        // Clear client cache and refresh all badges/sidebar AFTER the panel
-        // re-fetch completes, so server-side cache invalidation has propagated
-        clearCache();
-        updateSecurityBadges();
-
-        if ($('.folder-security-card').hasClass('active')) {
-          const $card = $('.folder-security-card');
-          const cardType = $card.data('folder-type');
-
-          if (cardType === 'organization') {
-            // Re-fetch org rules directly
-            const orgId = $card.data('folder-id');
-
-            fetchAccessRules('organization', orgId).then(function() {
-              const effective = getEffectiveFromCache('organization', String(orgId));
-              const $status = $card.find('.folder-security-status');
-              const $callout = $card.find('.folder-no-rules-callout');
-
-              if (effective.rules.length > 0) {
-                const summary = getActionsEnabledSummary(effective.rules);
-                let badgesHtml = '';
-
-                if (summary && summary.length) {
-                  badgesHtml = '<span class="security-action-badge">Access: ' + summary.join(', ') + '</span>';
-                }
-
-                $status.html(badgesHtml).show();
-                $callout.hide();
-              } else {
-                $status.hide();
-                $callout.show();
-              }
-            });
-          } else {
-            updateFolderSecurityCard(
-              $card.data('folder-id') || 'root',
-              $card.data('folder-name') || 'App Files'
-            );
-          }
-        }
-
-        const $activeRow = $('.file-row.active');
-
-        if ($activeRow.length === 1 && window.FileSecurityRules) {
-          const selType = $activeRow.data('file-type') === 'folder' ? 'folder' : 'file';
-
-          updateSelectedItemSecurity(selType, $activeRow.data('id'), $activeRow.find('.file-name span').first().text());
-        }
+      Fliplet.Modal.alert({
+        title: denied ? 'Permission denied' : 'Error',
+        message: denied
+          ? 'You don\'t have permission to modify access rules. Contact a publisher or organization admin.'
+          : 'Failed to save access rules. Please try again.'
       });
+      return;
+    } finally {
+      target.saving = false;
+      if (currentSecurityTarget === target) updateSaveButton();
+    }
 
+    if (currentSecurityTarget !== target) {
+      refreshSecurityIndicators();
+      return;
+    }
+
+    savedRules = rules;
+
+    if (JSON.stringify(currentRules) === JSON.stringify(rules)) {
+      await loadPanelRules(target);
+    } else {
+      target.policyRevision = null;
+      showPolicyStatus('The submitted rules were saved. Reload the latest rules before applying further changes.', true);
+      updateSaveButton();
+    }
+
+    refreshSecurityIndicators();
+
+    const $activeRow = $('.file-row.active');
+
+    if ($activeRow.length === 1 && window.FileSecurityRules) {
+      const selType = $activeRow.data('file-type') === 'folder' ? 'folder' : 'file';
+
+      updateSelectedItemSecurity(selType, $activeRow.data('id'), $activeRow.find('.file-name span').first().text());
+    }
+
+    if (currentSecurityTarget === target) {
       Fliplet.Modal.alert({
         title: 'Rules saved',
         message: 'Access rules saved successfully.'
       });
-    }).catch(function(err) {
-      console.error('[FileSecurityRules] Failed to save access rules:', err);
-
-      const statusCode = err && err.status;
-      const message = statusCode === 403
-        ? 'You don\'t have permission to modify access rules. Contact a publisher or organization admin.'
-        : 'Failed to save access rules. Please try again.';
-
-      Fliplet.Modal.alert({
-        title: statusCode === 403 ? 'Permission denied' : 'Error',
-        message: message
-      });
-    });
+    }
   }
 
   function initEventHandlers() {
@@ -1878,7 +1881,7 @@
 
       if (isNaN(index) || !currentRules[index]) return;
 
-      currentRules[index].enabled = !currentRules[index].enabled;
+      currentRules[index].enabled = currentRules[index].enabled === false;
       renderRulesTable();
       updateSaveButton();
     });
@@ -2092,6 +2095,7 @@
       const rule = collectRuleFromForm();
 
       if (editingRuleIndex !== null) {
+        rule.enabled = currentRules[editingRuleIndex].enabled !== false;
         currentRules[editingRuleIndex] = rule;
       } else {
         currentRules.push(rule);
@@ -2119,20 +2123,32 @@
       showPanelState('list');
     });
 
+    $(document).on('click.securityRules', '[data-reload-security-rules]', function(e) {
+      e.preventDefault();
+
+      const target = currentSecurityTarget;
+
+      if (!target || target.loading || target.saving) return;
+
+      confirmDiscardRules(target, function() {
+        loadPanelRules(target);
+      });
+    });
+
     // --- Save all rules ---
     $(document).on('click.securityRules', '.btn-save-rules', function(e) {
       e.preventDefault();
 
-      if (!currentSecurityTarget) return;
+      const target = currentSecurityTarget;
 
-      // If going from rules → no rules, confirm before saving
-      const hadRules = savedRules.length > 0;
-      const hasNoRules = currentRules.length === 0;
+      if (!canSavePanel(target)) return;
 
-      if (hadRules && hasNoRules) {
+      const rules = JSON.parse(JSON.stringify(currentRules));
+
+      if (savedRules.length > 0 && rules.length === 0) {
         Fliplet.Modal.confirm({
           title: 'Remove all access rules?',
-          message: 'This ' + currentSecurityTarget.type + ' will no longer be accessible to app users.',
+          message: 'The rules saved on this item will be removed. Any inherited rules will apply.',
           buttons: {
             cancel: {
               label: 'Cancel',
@@ -2145,14 +2161,14 @@
           }
         }).then(function(result) {
           if (result) {
-            performSave();
+            performSave(target, rules);
           }
         });
 
         return;
       }
 
-      performSave();
+      performSave(target, rules);
     });
 
     // --- Edit inherited rules (switch panel context without navigating file manager) ---
@@ -2163,32 +2179,35 @@
       const targetId = $(this).data('folder-id');
       const targetName = $(this).data('folder-name') || targetId;
 
-      // Push current context onto the stack so user can go back
-      if (currentSecurityTarget) {
-        panelContextStack.push({
-          type: currentSecurityTarget.type,
-          id: currentSecurityTarget.id,
-          name: currentSecurityTarget.name
-        });
-      }
+      const target = currentSecurityTarget;
 
-      if (inheritedType === 'organization') {
-        switchPanelContext('organization', targetId, targetName);
-      } else {
-        // For app-level inheritance, use 'root' which maps to app endpoint
-        switchPanelContext('folder', targetId || 'root', targetName);
-      }
+      if (!target || target.loading || target.saving) return;
+
+      confirmDiscardRules(target, function() {
+        panelContextStack.push(target);
+
+        if (inheritedType === 'organization') {
+          switchPanelContext('organization', targetId, targetName);
+        } else {
+          // For app-level inheritance, use 'root' which maps to app endpoint
+          switchPanelContext('folder', targetId || 'root', targetName);
+        }
+      });
     });
 
     // --- Back to previous context ---
     $(document).on('click.securityRules', '[data-back-to-context]', function(e) {
       e.preventDefault();
 
-      if (panelContextStack.length === 0) return;
+      const target = currentSecurityTarget;
 
-      const prev = panelContextStack.pop();
+      if (!target || target.loading || target.saving || panelContextStack.length === 0) return;
 
-      switchPanelContext(prev.type, prev.id, prev.name);
+      confirmDiscardRules(target, function() {
+        const prev = panelContextStack.pop();
+
+        switchPanelContext(prev.type, prev.id, prev.name);
+      });
     });
   }
 
